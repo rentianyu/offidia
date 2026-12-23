@@ -1,0 +1,152 @@
+name: Build arm64 APK & Windows x64 EXE
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SIGN_STORE_PASS: offidia123456
+  SIGN_ALIAS: offidia
+
+jobs:
+  apk-arm64:
+    name: Android arm64-v8a APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Assemble single HTML & sync Capacitor Android
+        run: |
+          cd mobile
+          npm ci
+          npm run sync:android
+
+      - name: Build signed release APK (arm64-v8a only)
+        env:
+          OFFIDIA_ANDROID_KEYSTORE: ${{ runner.temp }}/offidia.p12
+          OFFIDIA_ANDROID_KEY_ALIAS: offidia
+          OFFIDIA_ANDROID_KEYSTORE_PASSWORD: offidia123456
+        run: |
+          cp android-signing/offidia.p12 "$OFFIDIA_ANDROID_KEYSTORE"
+          cd mobile/android
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)
+          [ -n "$APK" ] || { echo 'APK not produced'; exit 1; }
+          cp "$APK" "$GITHUB_WORKSPACE/offidia-arm64-v8a.apk"
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -n 1)
+          "$AAPT" dump badging "$GITHUB_WORKSPACE/offidia-arm64-v8a.apk" | grep -E '^(package:|native-code:|sdkVersion:|targetSdkVersion:|application-label:)'
+          NATIVE=$("$AAPT" dump badging "$GITHUB_WORKSPACE/offidia-arm64-v8a.apk" | grep '^native-code:' || true)
+          [ "$NATIVE" = "native-code: 'arm64-v8a'" ] || { echo "Unexpected ABI: $NATIVE"; exit 1; }
+          "$ANDROID_HOME/build-tools/$(basename "$(dirname "$AAPT")")/apksigner" verify --print-certs "$GITHUB_WORKSPACE/offidia-arm64-v8a.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: offidia-arm64-v8a-apk
+          path: offidia-arm64-v8a.apk
+          if-no-files-found: error
+
+  exe-win-x64:
+    name: Windows x64 EXE
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+
+      - name: Build embedded single HTML
+        run: |
+          node tools/build.mjs --out desktop/index.html
+          Get-Item desktop/index.html | Select-Object Name, Length
+
+      - name: Go build (Wails v3, pure Go, no cgo)
+        working-directory: desktop
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          $VERSION = (node -e "import('../tools/assemble.mjs').then(m=>console.log(m.appVersion('../src')))").Trim()
+          Write-Host "Building Offidia $VERSION for windows/amd64"
+          go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$VERSION" -o ..\offidia-win-x64.exe .
+          if ($LASTEXITCODE -ne 0) { throw 'go build failed' }
+
+      - name: Verify PE x86-64 GUI and launch via WebView2 CDP
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path 'offidia-win-x64.exe').Path
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          $subsystem = [BitConverter]::ToUInt16($bytes, $pe + 24 + 68)
+          if ($machine -ne 0x8664) { throw "Not x86-64 PE: 0x$('{0:X4}' -f $machine)" }
+          if ($subsystem -ne 2) { throw "Not Windows GUI subsystem: $subsystem" }
+          Write-Host "PE OK: x86-64, GUI, $([math]::Round($bytes.Length / 1MB, 2)) MB"
+
+          $env:OFFIDIA_DEBUG_PORT = '9222'
+          $proc = Start-Process -FilePath $exe -PassThru
+          $ready = $false
+          for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 500
+            try {
+              $pages = Invoke-RestMethod -Uri 'http://127.0.0.1:9222/json/list' -TimeoutSec 2
+              if ($pages | Where-Object { $_.title -like '*Offidia*' }) { $ready = $true; break }
+            } catch {}
+          }
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          if (-not $ready) { throw 'WebView2 CDP did not report an Offidia window' }
+          Write-Host 'Runtime OK: WebView2 loaded Offidia'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: offidia-win-x64-exe
+          path: offidia-win-x64.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [apk-arm64, exe-win-x64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum offidia-arm64-v8a.apk offidia-win-x64.exe > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/offidia-arm64-v8a.apk
+            dist/offidia-win-x64.exe
+            dist/SHA256SUMS
